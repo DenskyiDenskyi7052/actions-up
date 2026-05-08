@@ -1,0 +1,699 @@
+import semver from 'semver'
+
+import type { GitHubClient } from '../../types/github-client'
+import type { GitHubAction } from '../../types/github-action'
+import type { ActionUpdate } from '../../types/action-update'
+import type { UpdateStyle } from '../../types/update-style'
+
+import { normalizeVersion } from '../versions/normalize-version'
+import { createGitHubClient } from './create-github-client'
+import { isSemverLike } from '../versions/is-semver-like'
+
+/**
+ * Internal result for a single release/tag lookup, enriched with status info.
+ */
+interface ReleaseCheckResult extends LatestInfo {
+  /**
+   * Detected style of the current reference being evaluated.
+   */
+  currentRefType?: ActionUpdate['currentRefType']
+
+  /**
+   * Whether lookup succeeded or was skipped (e.g., branch ref).
+   */
+  status?: 'skipped' | 'ok'
+
+  /**
+   * Reason why lookup was skipped, if applicable.
+   */
+  skipReason?: 'branch'
+
+  /**
+   * Action name this result belongs to.
+   */
+  actionName: string
+}
+
+/**
+ * Information about the latest version of an action.
+ */
+interface LatestInfo {
+  /**
+   * Publication date of the latest version.
+   */
+  publishedAt: Date | null
+
+  /**
+   * Latest version string.
+   */
+  version: string | null
+
+  /**
+   * SHA hash of the latest version.
+   */
+  sha: string | null
+}
+
+/**
+ * Check for updates for GitHub Actions.
+ *
+ * @param actions - Array of GitHub Actions to check.
+ * @param token - Optional GitHub token for authentication.
+ * @param options - Additional options (e.g., include branch refs, shared
+ *   client).
+ * @returns Array of update information.
+ */
+export async function checkUpdates(
+  actions: GitHubAction[],
+  token?: string,
+  options?: {
+    includeBranches?: boolean
+    client?: GitHubClient
+    style?: UpdateStyle
+  },
+): Promise<ActionUpdate[]> {
+  let client = options?.client ?? createGitHubClient(token)
+  let includeBranches = options?.includeBranches ?? false
+  let style = options?.style ?? 'sha'
+
+  /**
+   * Filter external actions and reusable workflows.
+   */
+  let externalActions = actions.filter(
+    action => action.type === 'external' || action.type === 'reusable-workflow',
+  )
+
+  if (externalActions.length === 0) {
+    return []
+  }
+
+  /**
+   * Group by action name to avoid duplicate API calls.
+   */
+  let uniqueActions = new Map<string, GitHubAction[]>()
+
+  for (let action of externalActions) {
+    let group = uniqueActions.get(action.name) ?? []
+    group.push(action)
+    uniqueActions.set(action.name, group)
+  }
+
+  /**
+   * Track rate limit errors with shared state.
+   */
+  let sharedState = {
+    rateLimitError: null as Error | null,
+    rateLimitHit: false,
+  }
+
+  /**
+   * Fetch releases sequentially to stop on rate limit.
+   */
+  let releaseResults = await [...uniqueActions.keys()].reduce(
+    (promise, actionName) =>
+      promise.then(async results => {
+        /**
+         * Skip remaining if rate limit hit.
+         */
+        if (sharedState.rateLimitHit) {
+          return [
+            ...results,
+            {
+              currentRefType: 'unknown',
+              publishedAt: null,
+              version: null,
+              actionName,
+              sha: null,
+            },
+          ]
+        }
+
+        /**
+         * Parse owner/repo from actionName, which may include path.
+         */
+        let segments = actionName.split('/')
+        if (segments.length < 2) {
+          return [
+            ...results,
+            {
+              currentRefType: 'unknown',
+              publishedAt: null,
+              version: null,
+              actionName,
+              sha: null,
+            },
+          ]
+        }
+        let [owner, repo] = segments
+
+        if (!owner || !repo) {
+          return [
+            ...results,
+            {
+              currentRefType: 'unknown',
+              publishedAt: null,
+              version: null,
+              actionName,
+              sha: null,
+            },
+          ]
+        }
+
+        try {
+          /**
+           * First check if current versions are branches - if so, skip update
+           * check unless explicitly allowed.
+           */
+          let currentVersions = uniqueActions.get(actionName)!
+          let firstVersion = currentVersions[0]?.version
+          let currentReferenceType = deriveCurrentReferenceType(firstVersion)
+          if (
+            firstVersion &&
+            !isSha(firstVersion) &&
+            !isSemverLike(firstVersion)
+          ) {
+            let referenceType = await client.getRefType(
+              owner,
+              repo,
+              firstVersion,
+            )
+            currentReferenceType =
+              referenceType === 'branch' || referenceType === 'tag' ?
+                referenceType
+              : currentReferenceType
+            if (referenceType === 'branch' && !includeBranches) {
+              /**
+               * Skip update check for branch references.
+               */
+              return [
+                ...results,
+                {
+                  currentRefType: currentReferenceType,
+                  skipReason: 'branch' as const,
+                  status: 'skipped' as const,
+                  publishedAt: null,
+                  version: null,
+                  actionName,
+                  sha: null,
+                },
+              ]
+            }
+          }
+
+          /**
+           * Get latest release first to minimize requests.
+           */
+          let release = await client.getLatestRelease(owner, repo)
+
+          if (!release) {
+            let allReleases = await client.getAllReleases(owner, repo, 1)
+            let stableRelease = allReleases.find(
+              currentRelease => !currentRelease.isPrerelease,
+            )
+            release = stableRelease ?? allReleases[0] ?? null
+          }
+
+          /**
+           * If we have a release, prefer it and avoid tags, except when the
+           * release tag looks like a moving major (e.g., v1). In that case, try
+           * tags to find a more specific highest semver.
+           */
+          if (release) {
+            let { publishedAt, version, sha } = release
+            let considerTags = false
+            {
+              /**
+               * Consider tags when:
+               *
+               * - Release version is missing/empty
+               * - Or it's a moving major (v1)
+               * - Or it doesn't parse as valid semver after normalization.
+               */
+              let normalized = normalizeVersion(version)
+              let hasVersion = Boolean(version && version.trim() !== '')
+              let majorOnly = hasVersion && /^v?\d+$/u.test(version.trim())
+              let valid = semver.valid(normalized)
+              considerTags =
+                !hasVersion || majorOnly || !valid || !isSemverLike(version)
+            }
+
+            if (considerTags) {
+              let tags = await client.getAllTags(owner, repo, 30)
+              if (tags.length > 0) {
+                let semverCandidates = tags
+                  .filter(tag => isSemverLike(tag.tag))
+                  .map(tag => ({
+                    v: semver.valid(normalizeVersion(tag.tag))!,
+                    raw: tag,
+                  }))
+
+                if (semverCandidates.length > 0) {
+                  /**
+                   * Sort desc; tie-break to prefer more specific (x.y.z).
+                   */
+                  semverCandidates.sort((a, b) => {
+                    let cmp = semver.rcompare(a.v, b.v)
+                    if (cmp !== 0) {
+                      return cmp
+                    }
+                    let aSpecific = /\d+\.\d+/u.test(a.raw.tag) ? 1 : 0
+                    let bSpecific = /\d+\.\d+/u.test(b.raw.tag) ? 1 : 0
+                    return bSpecific - aSpecific
+                  })
+
+                  let best = semverCandidates[0]!.raw
+                  let releaseSem = semver.valid(
+                    normalizeVersion(version) ?? undefined,
+                  )
+
+                  /**
+                   * If best tag is newer or same but more specific, prefer it.
+                   */
+                  if (
+                    !releaseSem ||
+                    semver.gt(semverCandidates[0]!.v, releaseSem) ||
+                    (semver.eq(semverCandidates[0]!.v, releaseSem) &&
+                      /\d+\.\d+/u.test(best.tag))
+                  ) {
+                    let tagVersion = best.tag
+                    let tagSha = best.sha?.length ? best.sha : null
+                    if (!tagSha && tagVersion) {
+                      try {
+                        tagSha = await client.getTagSha(owner, repo, tagVersion)
+                      } catch (error) {
+                        if (isRateLimitError(error)) {
+                          throw error
+                        }
+                      }
+                    }
+                    return [
+                      ...results,
+                      {
+                        currentRefType: currentReferenceType,
+                        version: tagVersion,
+                        publishedAt: null,
+                        sha: tagSha,
+                        actionName,
+                      },
+                    ]
+                  }
+                }
+              }
+            }
+
+            if (version) {
+              let releaseSha = sha
+              try {
+                let tagSha = await client.getTagSha(owner, repo, version)
+                sha = tagSha ?? releaseSha
+              } catch (error) {
+                if (isRateLimitError(error)) {
+                  throw error
+                }
+                /**
+                 * Ignore SHA fetch errors and keep the release SHA as fallback.
+                 */
+                sha = releaseSha
+              }
+            }
+            return [
+              ...results,
+              {
+                currentRefType: currentReferenceType,
+                status: 'ok' as const,
+                publishedAt,
+                actionName,
+                version,
+                sha,
+              },
+            ]
+          }
+
+          /**
+           * No releases found: fetch tags and choose the best semver tag.
+           */
+          let tags = await client.getAllTags(owner, repo, 30)
+          if (tags.length > 0) {
+            /**
+             * Prefer the highest semver tag; among equal numeric versions,
+             * prefer more specific (x.y.z over v1). If no semver-like tags,
+             * fallback to the first tag as returned by the API (most recent by
+             * commit date).
+             */
+            let semverCandidates = tags
+              .filter(tag => isSemverLike(tag.tag))
+              .map(tag => ({
+                v: semver.valid(normalizeVersion(tag.tag))!,
+                raw: tag,
+              }))
+
+            let best: (typeof tags)[number]
+            if (semverCandidates.length > 0) {
+              semverCandidates.sort((a, b) => {
+                let cmp = semver.rcompare(a.v, b.v)
+                if (cmp !== 0) {
+                  return cmp
+                }
+                /**
+                 * Tie-breaker: prefer more specific tags containing a dot.
+                 */
+                let aSpecific = /\d+\.\d+/u.test(a.raw.tag) ? 1 : 0
+                let bSpecific = /\d+\.\d+/u.test(b.raw.tag) ? 1 : 0
+                return bSpecific - aSpecific
+              })
+              best = semverCandidates[0]!.raw
+            } else {
+              best = tags[0]!
+            }
+
+            let version = best.tag
+            let sha = best.sha?.length ? best.sha : null
+            if (!sha && version) {
+              try {
+                sha = await client.getTagSha(owner, repo, version)
+              } catch (error) {
+                if (isRateLimitError(error)) {
+                  throw error
+                }
+                /**
+                 * Ignore SHA fetch errors.
+                 */
+              }
+            }
+            return [
+              ...results,
+              {
+                currentRefType: currentReferenceType,
+                status: 'ok' as const,
+                publishedAt: null,
+                actionName,
+                version,
+                sha,
+              },
+            ]
+          }
+
+          return [
+            ...results,
+            {
+              currentRefType: currentReferenceType,
+              publishedAt: null,
+              version: null,
+              actionName,
+              sha: null,
+            },
+          ]
+        } catch (error: unknown) {
+          /**
+           * Handle rate limit errors specially.
+           */
+          if (error instanceof Error && error.name === 'GitHubRateLimitError') {
+            sharedState.rateLimitHit = true
+            sharedState.rateLimitError = error
+            /**
+             * Don't log individual rate limit errors.
+             */
+            return [
+              ...results,
+              {
+                currentRefType: 'unknown',
+                publishedAt: null,
+                version: null,
+                actionName,
+                sha: null,
+              },
+            ]
+          }
+          /**
+           * Log other failures per action.
+           */
+          console.warn(`Failed to check ${actionName}:`, error)
+          return [
+            ...results,
+            {
+              currentRefType: 'unknown',
+              publishedAt: null,
+              version: null,
+              actionName,
+              sha: null,
+            },
+          ]
+        }
+      }),
+    Promise.resolve([] as ReleaseCheckResult[]),
+  )
+
+  /**
+   * If rate limit was hit, throw a user-friendly error.
+   */
+  if (sharedState.rateLimitError) {
+    let usingToken = Boolean(token ?? process.env['GITHUB_TOKEN'])
+    let base =
+      sharedState.rateLimitError.message || 'GitHub API rate limit exceeded.'
+    let message = `${base}\n${
+      usingToken ?
+        'Wait for reset or reduce request rate.'
+      : 'Please set GITHUB_TOKEN environment variable to increase the limit.\n' +
+        'See: https://github.com/azat-io/actions-up?tab=readme-ov-file#github-token'
+    }`
+
+    let error = new Error(message)
+    error.name = 'GitHubRateLimitError'
+    throw error
+  }
+
+  /**
+   * Create cache from results.
+   */
+  let cache = new Map<string, ReleaseCheckResult>()
+  for (let result of releaseResults) {
+    cache.set(result.actionName, {
+      currentRefType: result.currentRefType,
+      publishedAt: result.publishedAt,
+      actionName: result.actionName,
+      skipReason: result.skipReason,
+      version: result.version,
+      status: result.status,
+      sha: result.sha,
+    })
+  }
+
+  /**
+   * Create updates for all actions.
+   */
+  let updates: ActionUpdate[] = []
+
+  for (let action of externalActions) {
+    let cached = cache.get(action.name)
+    if (cached) {
+      updates.push(
+        createUpdate(
+          action,
+          {
+            publishedAt: cached.publishedAt,
+            version: cached.version,
+            sha: cached.sha,
+          },
+          {
+            currentRefType: cached.currentRefType,
+            skipReason: cached.skipReason,
+            status: cached.status,
+            style,
+          },
+        ),
+      )
+    } else {
+      updates.push(
+        createUpdate(
+          action,
+          { publishedAt: null, version: null, sha: null },
+          {
+            currentRefType: deriveCurrentReferenceType(action.version),
+            style,
+          },
+        ),
+      )
+    }
+  }
+
+  return updates
+}
+
+/**
+ * Create update information for an action.
+ *
+ * @param action - GitHub Action to check.
+ * @param latest - Latest version info.
+ * @param meta - Additional metadata (e.g., skip status/reason).
+ * @returns Update information.
+ */
+function createUpdate(
+  action: GitHubAction,
+  latest: LatestInfo,
+  meta: {
+    currentRefType: ActionUpdate['currentRefType']
+    skipReason?: ActionUpdate['skipReason']
+    status?: ActionUpdate['status']
+    style: UpdateStyle
+  },
+): ActionUpdate {
+  let { version: latestVersion, sha: latestSha, publishedAt } = latest
+  let currentVersionRaw = action.version ?? 'unknown'
+  let currentVersion = normalizeVersion(currentVersionRaw)
+  let normalized = latestVersion ? normalizeVersion(latestVersion) : null
+  let currentReferenceType = meta.currentRefType
+  let { style } = meta
+
+  /**
+   * Default status is ok unless explicitly marked skipped.
+   */
+  let status: ActionUpdate['status'] = meta.status ?? 'ok'
+  let skipReason: ActionUpdate['skipReason'] = meta.skipReason
+
+  let hasUpdate = false
+  let isBreaking = false
+
+  if (status === 'skipped') {
+    return {
+      currentRefType: currentReferenceType,
+      currentVersion: currentVersionRaw,
+      isBreaking: false,
+      hasUpdate: false,
+      latestVersion,
+      publishedAt,
+      skipReason,
+      latestSha,
+      action,
+      status,
+    }
+  }
+
+  if (currentVersion && isSha(currentVersion)) {
+    if (latestSha) {
+      hasUpdate = !compareSha(currentVersion, latestSha)
+    } else if (normalized) {
+      hasUpdate = true
+    }
+  } else if (currentVersion && normalized) {
+    let currentSemver = semver.valid(currentVersion)
+    let latestSemver = semver.valid(normalized)
+
+    if (currentSemver && latestSemver) {
+      hasUpdate = semver.lt(currentSemver, latestSemver)
+
+      if (hasUpdate) {
+        let currentMajor = semver.major(currentSemver)
+        let latestMajor = semver.major(latestSemver)
+        isBreaking = latestMajor > currentMajor
+      }
+      /**
+       * If versions are equal but current ref is an unpinned tag and latest SHA
+       * is known, suggest pinning to SHA.
+       */
+      if (
+        !hasUpdate &&
+        semver.eq(currentSemver, latestSemver) &&
+        !isSha(action.version) &&
+        latestSha &&
+        style === 'sha'
+      ) {
+        hasUpdate = true
+        isBreaking = false
+      }
+    } else if (currentVersion !== normalized) {
+      hasUpdate = true
+    }
+  }
+
+  return {
+    currentRefType: currentReferenceType,
+    currentVersion: currentVersionRaw,
+    latestVersion,
+    publishedAt,
+    isBreaking,
+    skipReason,
+    latestSha,
+    hasUpdate,
+    action,
+    status,
+  }
+}
+
+/**
+ * Compare two SHA hashes, accounting for short and long formats.
+ *
+ * @param sha1 - First SHA hash.
+ * @param sha2 - Second SHA hash.
+ * @returns True if the SHAs refer to the same commit.
+ */
+function compareSha(sha1: string, sha2: string): boolean {
+  /**
+   * Normalize by removing 'v' prefix if present.
+   */
+  let normalized1 = sha1.replace(/^v/u, '')
+  let normalized2 = sha2.replace(/^v/u, '')
+
+  /**
+   * If one SHA is shorter, compare only the common prefix.
+   */
+  let minLength = Math.min(normalized1.length, normalized2.length)
+
+  /**
+   * Both must be at least 7 characters (minimum SHA length).
+   */
+  if (minLength < 7) {
+    return false
+  }
+
+  /**
+   * Compare the common prefix.
+   */
+  return (
+    normalized1.slice(0, Math.max(0, minLength)).toLowerCase() ===
+    normalized2.slice(0, Math.max(0, minLength)).toLowerCase()
+  )
+}
+
+/**
+ * Check if a string is a Git SHA hash.
+ *
+ * @param value - String to check.
+ * @returns True if the string is a SHA hash.
+ */
+function isSha(value: undefined | string | null): boolean {
+  if (!value) {
+    return false
+  }
+
+  /**
+   * Remove 'v' prefix if present.
+   */
+  let normalized = value.replace(/^v/u, '')
+
+  /**
+   * Check if it matches SHA pattern (7-40 hex characters).
+   */
+  return /^[0-9a-f]{7,40}$/iu.test(normalized)
+}
+
+function deriveCurrentReferenceType(
+  version: undefined | string | null,
+): ActionUpdate['currentRefType'] {
+  if (!version) {
+    return 'unknown'
+  }
+
+  if (isSha(version)) {
+    return 'sha'
+  }
+
+  if (isSemverLike(version)) {
+    return 'tag'
+  }
+
+  return 'unknown'
+}
+
+function isRateLimitError(error: unknown): error is Error {
+  return error instanceof Error && error.name === 'GitHubRateLimitError'
+}
